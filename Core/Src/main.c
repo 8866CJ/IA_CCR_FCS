@@ -40,9 +40,11 @@
 #define LOOP_MS             10      // 100 Hz
 #define TELEMETRY_EVERY     5       // loops, 20 Hz
 #define IMU_FAIL_LIMIT      5       // failed reads in a row before we stop asking
-#define BARO_FAIL_LIMIT     3       // lower: its driver can wait 100 ms per try
+#define BARO_FAIL_LIMIT     3
 #define BARO_SILENT_MS      500     // no new sample for this long = broken
-#define SENSOR_RETRY_MS     2000    // try a broken sensor again this often, on the pad only
+#define SENSOR_RETRY_MS     2000    // restart a broken sensor this often, never while steering
+#define QUICK_RETRY_LOOPS   10      // just try to read a broken sensor again, any time
+#define I2C_BUSY_MAX_MS     2       // bus busy for longer than this = stuck, reset it
 #define LOG_MAX_PER_LOOP    3       // flash writes per loop while catching up
 #define LOG_BUDGET_MS       3       // no extra writes once the loop has taken this long, so even
                                     // the slowest flash page writes (3 ms each) fit in 10 ms
@@ -84,6 +86,7 @@ static int baro_fails;
 static int flash_fails;
 static uint32_t last_baro_ms;
 static uint32_t last_retry_ms;
+static uint32_t loop_count;
 
 static LogRing log_ring;            // about 10 KB
 static SettingsRecord settings_record;
@@ -104,6 +107,48 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+// A sensor that was cut off in the middle of a reply can hold SDA low forever.
+// Clocking SCL 9 times lets it finish, then a stop condition frees the bus.
+static void free_i2c_bus(void)
+{
+  GPIO_InitTypeDef pins = {0};
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_SET);
+  pins.Pin = GPIO_PIN_6 | GPIO_PIN_7;       // SCL, SDA
+  pins.Mode = GPIO_MODE_OUTPUT_OD;
+  pins.Pull = GPIO_NOPULL;
+  pins.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &pins);
+
+  // each step waits a few microseconds, about 100 kHz or slower
+  for (int i = 0; i < 10; i++) {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
+    if (i == 9) {
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+    }
+    for (volatile int wait = 0; wait < 300; wait++) {}
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
+    for (volatile int wait = 0; wait < 300; wait++) {}
+  }
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
+}
+
+// Call before talking to a sensor. A glitch (motor ignition for example) can leave the
+// I2C peripheral stuck "busy", which would block both sensors for the rest of the flight.
+static int i2c_ready(void)
+{
+  uint32_t start = HAL_GetTick();
+
+  while (__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY)) {
+    if (HAL_GetTick() - start >= I2C_BUSY_MAX_MS) {
+      HAL_I2C_Init(&hi2c1);     // resets the peripheral, takes microseconds
+      return !__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY);
+    }
+  }
+  return 1;
+}
+
 static void start_imu(void)
 {
   imu_working = LSM6DS3TR_Init(&imu, &hi2c1) == HAL_OK;
@@ -129,13 +174,14 @@ static void read_imu(void)
   float gyro[3];
 
   inputs.imu_ok = 0;
-  if (!imu_working) {
+  if (!imu_working && loop_count % QUICK_RETRY_LOOPS != 0) {
     return;
   }
-  if (LSM6DS3TR_ReadAccel(&imu, accel) == HAL_OK && LSM6DS3TR_ReadGyro(&imu, gyro) == HAL_OK) {
+  if (i2c_ready() && LSM6DS3TR_ReadAccel(&imu, accel) == HAL_OK && LSM6DS3TR_ReadGyro(&imu, gyro) == HAL_OK) {
     FlightControl_MapImuAxes(accel, inputs.accel_g);
     FlightControl_MapImuAxes(gyro, inputs.gyro_dps);
     inputs.imu_ok = 1;
+    imu_working = 1;
     imu_fails = 0;
   } else if (++imu_fails >= IMU_FAIL_LIMIT) {
     imu_working = 0;
@@ -149,10 +195,10 @@ static void read_barometer(void)
   float temperature;
 
   inputs.baro_new = 0;
-  if (!baro_working) {
-    return;
+  if (!baro_working && loop_count % QUICK_RETRY_LOOPS != QUICK_RETRY_LOOPS / 2) {
+    return;     // half way between the IMU's tries, so one loop never waits for both
   }
-  HAL_StatusTypeDef result = BMP581_IsDataReady(&barometer, &ready);
+  HAL_StatusTypeDef result = i2c_ready() ? BMP581_IsDataReady(&barometer, &ready) : HAL_ERROR;
   if (result == HAL_OK && ready) {
     result = BMP581_Read(&barometer, &pressure, &temperature);
   }
@@ -167,21 +213,28 @@ static void read_barometer(void)
     inputs.pressure_pa = pressure;
     temperature_c = temperature;
     inputs.baro_new = 1;
+    baro_working = 1;
     last_baro_ms = inputs.time_ms;
   } else if (inputs.time_ms - last_baro_ms >= BARO_SILENT_MS) {
     baro_working = 0;
   }
 }
 
-// Only on the pad: starting a sensor can block for over 100 ms
+// For a sensor that needs its settings again. Never while steering, because
+// starting one can block for over 100 ms.
 static void retry_broken_sensors(void)
 {
-  if (flight.state != PAD_IDLE || (imu_working && baro_working)
+  if (flight.state == POWERED_ASCENT || (imu_working && baro_working)
       || inputs.time_ms - last_retry_ms < SENSOR_RETRY_MS) {
     return;
   }
   last_retry_ms = inputs.time_ms;
-  HAL_I2C_Init(&hi2c1);     // resets the I2C peripheral in case it got stuck
+  free_i2c_bus();
+  HAL_I2C_DeInit(&hi2c1);   // so the init below also gives the pins back to I2C
+  HAL_I2C_Init(&hi2c1);
+  if (!i2c_ready()) {
+    return;                 // still stuck, don't waste time on both sensors
+  }
   if (!imu_working) {
     start_imu();
   }
@@ -371,7 +424,6 @@ int main(void)
 
   uint32_t next_loop_ms = HAL_GetTick();
   uint32_t last_loop_ms = next_loop_ms;
-  uint32_t loop_count = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -411,12 +463,13 @@ int main(void)
     Servo_Write(&servo_x, flight.gimbal_deg[0] * SERVO_X_DEG_PER_GIMBAL_DEG);
     Servo_Write(&servo_y, flight.gimbal_deg[1] * SERVO_Y_DEG_PER_GIMBAL_DEG);
 
-    if (previous_state == PAD_IDLE && flight.state == POWERED_ASCENT) {
+    if (previous_state != POWERED_ASCENT && flight.state == POWERED_ASCENT) {
       FlightLog_MakeSettings(&settings_record, now, LOOP_MS);
       settings_pending = 1;
 
       /* >>> GIMBAL RELEASE SERVO GOES HERE (Sai Yajwin and Rutvik) <<<
-       * This runs exactly once, on PAD_IDLE -> POWERED_ASCENT.
+       * This runs when a launch is detected. After a bump on the pad that looked
+       * like a launch, it runs again for the real one.
        * PB5 = TIM3 CH2 is already configured but its PWM is NOT started.
        * Plan from the task sheet: hold at 90 deg before launch (Servo_Start and
        * a write in USER CODE 2 above), go to 0 deg here.
@@ -425,7 +478,7 @@ int main(void)
        * A false launch returns to PAD_IDLE, decide whether to re-latch then. */
     }
 
-    // drain before adding, so the full prelaunch ring loses nothing at launch
+    // drain before adding, so there is room in the full prelaunch ring at launch
     write_log_to_flash(now);
     if (!flight.landed) {
       add_log_record();
@@ -494,6 +547,7 @@ static void MX_I2C1_Init(void)
 {
 
   /* USER CODE BEGIN I2C1_Init 0 */
+  free_i2c_bus();
 
   /* USER CODE END I2C1_Init 0 */
 

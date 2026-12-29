@@ -61,11 +61,13 @@ Do everything here with **no motor and no pyro charges** anywhere near the board
 ## 6. Logging
 
 - [ ] Shake test: a false launch starts logging, then returns to PAD_IDLE about 10 seconds after it goes still.
+      Carry it up and down some stairs after the shake too, it must still get back to PAD_IDLE.
+- [ ] Unplug and replug the IMU and the barometer while running: both must come back by themselves.
 - [ ] The flash is **never erased automatically**. It holds about 27 minutes of flight, and there is no
       tool yet to download or erase it. Both are needed before the first flight.
 - [ ] Time one pass of the main loop with a scope or logic analyzer. It must stay under 10 ms.
 
 ## 7. On the pad
 
-- [ ] The laptop shows PAD_IDLE and every sensor OK. If it shows any other state, power cycle the rocket:
-      it will not steer unless it starts from PAD_IDLE.
+- [ ] The laptop shows PAD_IDLE and every sensor OK. After a bump it can take about 20 seconds to get back to
+      PAD_IDLE. If it does not, power cycle the rocket.

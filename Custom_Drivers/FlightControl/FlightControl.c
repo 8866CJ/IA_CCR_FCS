@@ -43,14 +43,16 @@ float PidAxis_Update(PidAxis *pid, float tilt_deg, float rate_dps, float dt_s)
     pid->d = -FC_PID_KD * rate_dps;                 // from the gyro, not from the tilt
 
     // Anti-windup: only keep the new integral if the output is not at the limit
-    pid->saturated = fabsf(pid->p + FC_PID_KI * new_integral + pid->d) > FC_GIMBAL_LIMIT_DEG;
-    if (!pid->saturated) {
+    if (fabsf(pid->p + FC_PID_KI * new_integral + pid->d) <= FC_GIMBAL_LIMIT_DEG) {
         pid->integral = new_integral;
     }
     pid->i = FC_PID_KI * pid->integral;
 
+    float output = pid->p + pid->i + pid->d;
+    pid->saturated = fabsf(output) >= FC_GIMBAL_LIMIT_DEG;
+
     // Minus sign: the controls team's simulation uses gimbal = -u
-    return -clamp(pid->p + pid->i + pid->d, FC_GIMBAL_LIMIT_DEG);
+    return -clamp(output, FC_GIMBAL_LIMIT_DEG);
 }
 
 void FlightControl_MapImuAxes(const float chip[3], float rocket[3])
@@ -100,8 +102,15 @@ static void enter_state(FlightControl *fc, FlightState state, uint32_t now)
     fc->state = state;
     fc->state_start_ms = now;
     fc->accel_time_ms = 0;
+    fc->rest_time_ms = 0;
     fc->below_peak_count = 0;
     fc->still_started = 0;
+}
+
+static void start_powered_ascent(FlightControl *fc, uint32_t now)
+{
+    enter_state(fc, POWERED_ASCENT, now);
+    fc->peak_altitude_m = fc->altitude_m;
 }
 
 // Back to PAD_IDLE after a false launch. Arm status, command ids and the pad
@@ -116,6 +125,7 @@ static void reset_to_pad(FlightControl *fc, uint32_t now)
     fc->last_command_result = old.last_command_result;
     fc->pad_pressure_pa = old.pad_pressure_pa;
     fc->altitude_m = old.altitude_m;
+    fc->last_altitude_m = old.last_altitude_m;
     fc->rate_filtered_dps[0] = old.rate_filtered_dps[0];
     fc->rate_filtered_dps[1] = old.rate_filtered_dps[1];
     fc->last_time_ms = now;
@@ -131,10 +141,13 @@ static void update_altitude(FlightControl *fc, float pressure_pa)
     }
 
     // Standard barometric formula
+    fc->last_altitude_m = fc->altitude_m;
     fc->altitude_m = 44330.0f * (1.0f - powf(pressure_pa / fc->pad_pressure_pa, 0.190295f));
 
-    if (fc->state != PAD_IDLE && fc->altitude_m > fc->peak_altitude_m) {
-        fc->peak_altitude_m = fc->altitude_m;
+    // Two samples in a row have to be that high, so one pressure spike can't fake a peak
+    float confirmed_m = fminf(fc->altitude_m, fc->last_altitude_m);
+    if (fc->state != PAD_IDLE && confirmed_m > fc->peak_altitude_m) {
+        fc->peak_altitude_m = confirmed_m;
     }
 }
 
@@ -157,15 +170,15 @@ static int is_still(FlightControl *fc, uint32_t now)
     return now - fc->still_start_ms >= FC_STILL_TIME_MS;
 }
 
-// Adds up how long a condition has been true. A failed IMU reading adds nothing
-// (and takes nothing away), so stale data can never cause a transition.
-static int held_for(FlightControl *fc, int imu_ok, int condition, uint32_t step_ms, uint32_t needed_ms)
+// Adds up how long a condition has been true. A failed IMU reading adds nothing,
+// so stale data can never cause a transition.
+static int held_for(uint32_t *timer_ms, int imu_ok, int condition, uint32_t step_ms, uint32_t needed_ms)
 {
     if (!imu_ok) {
         return 0;
     }
-    fc->accel_time_ms = condition ? fc->accel_time_ms + step_ms : 0;
-    return fc->accel_time_ms >= needed_ms;
+    *timer_ms = condition ? *timer_ms + step_ms : 0;
+    return *timer_ms >= needed_ms;
 }
 
 void FlightControl_Update(FlightControl *fc, const FlightInputs *in)
@@ -183,22 +196,44 @@ void FlightControl_Update(FlightControl *fc, const FlightInputs *in)
         update_altitude(fc, in->pressure_pa);
     }
 
+    // Too long without IMU data: what it said before the gap no longer counts
+    fc->imu_gap_ms = in->imu_ok ? 0 : fc->imu_gap_ms + step_ms;
+    if (fc->imu_gap_ms > FC_IMU_MAX_GAP_MS) {
+        fc->accel_time_ms = 0;
+        fc->rest_time_ms = 0;
+    }
+
+    // A bump can look like a launch. Until the rocket has really flown, keep watching
+    // for the real one, otherwise a launch soon after a bump would not be steered.
+    int never_flew = fc->peak_altitude_m <= FC_FALSE_LAUNCH_MAX_ALT_M;
+    int thrust = in->accel_g[2] > FC_LAUNCH_ACCEL_G;
+
     switch (fc->state) {
     case PAD_IDLE:
-        if (held_for(fc, in->imu_ok, in->accel_g[2] > FC_LAUNCH_ACCEL_G, step_ms, FC_LAUNCH_TIME_MS)) {
-            enter_state(fc, POWERED_ASCENT, now);
-            fc->peak_altitude_m = fc->altitude_m;
+        if (held_for(&fc->accel_time_ms, in->imu_ok, thrust, step_ms, FC_LAUNCH_TIME_MS)) {
+            start_powered_ascent(fc, now);
         }
         break;
 
-    case POWERED_ASCENT:
-        if (held_for(fc, in->imu_ok, in->accel_g[2] < FC_BURNOUT_ACCEL_G, step_ms, FC_BURNOUT_TIME_MS)
+    case POWERED_ASCENT: {
+        // The motor gives well over 1 g and coasting gives about 0 g, so a steady 1 g
+        // means the rocket is on the ground or in someone's hands
+        int at_rest = fabsf(in->accel_g[2] - 1.0f) < FC_REST_BAND_G;
+        if (held_for(&fc->accel_time_ms, in->imu_ok, in->accel_g[2] < FC_BURNOUT_ACCEL_G,
+                     step_ms, FC_BURNOUT_TIME_MS)
+                || held_for(&fc->rest_time_ms, in->imu_ok, at_rest, step_ms, FC_REST_TIME_MS)
                 || now - fc->state_start_ms >= FC_POWERED_MAX_MS) {
             enter_state(fc, UNPOWERED_ASCENT, now);
         }
         break;
+    }
 
     case UNPOWERED_ASCENT:
+        if (never_flew
+                && held_for(&fc->accel_time_ms, in->imu_ok, thrust, step_ms, FC_LAUNCH_TIME_MS)) {
+            start_powered_ascent(fc, now);
+            break;
+        }
         if (!baro_new) {
             break;
         }
@@ -209,14 +244,23 @@ void FlightControl_Update(FlightControl *fc, const FlightInputs *in)
         }
         if (fc->below_peak_count >= FC_APOGEE_SAMPLES) {
             enter_state(fc, DESCENT, now);
-        } else if (is_still(fc, now) && fc->peak_altitude_m <= FC_FALSE_LAUNCH_MAX_ALT_M) {
+        } else if (is_still(fc, now) && never_flew) {
             reset_to_pad(fc, now);      // it was a bump, not a launch
         }
         break;
 
     case DESCENT:
+        if (never_flew
+                && held_for(&fc->accel_time_ms, in->imu_ok, thrust, step_ms, FC_LAUNCH_TIME_MS)) {
+            start_powered_ascent(fc, now);
+            break;
+        }
         if (baro_new && is_still(fc, now)) {
-            fc->landed = 1;
+            if (never_flew) {
+                reset_to_pad(fc, now);  // carried downstairs after a bump, for example
+            } else {
+                fc->landed = 1;
+            }
         }
         break;
     }

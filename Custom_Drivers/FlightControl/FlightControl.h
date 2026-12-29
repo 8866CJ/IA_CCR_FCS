@@ -21,13 +21,18 @@
 #define FC_BURNOUT_ACCEL_G          0.5f    // g. Our estimate: coasting reads 0 or negative (drag)
 #define FC_BURNOUT_TIME_MS          100     // ms
 #define FC_POWERED_MAX_MS           6000    // ms. F15 burns 3.45 s. Backup exit from POWERED_ASCENT
-                                            // if the pad gets shaken or the IMU dies mid-burn
+                                            // if the IMU dies mid-burn
+#define FC_REST_BAND_G              0.3f    // g. Within this of 1 g = sitting still or being carried...
+#define FC_REST_TIME_MS             1000    // ms ...for this long in POWERED_ASCENT = it was only a bump
+#define FC_IMU_MAX_GAP_MS           50      // ms. A longer gap in IMU data restarts those timers
 
 // --- Apogee, landing and false launch, using the barometer (10 Hz samples)
 #define FC_APOGEE_DROP_M            2.0f    // m below the highest point, well above barometer noise
 #define FC_APOGEE_SAMPLES           3       // new samples in a row
-#define FC_FALSE_LAUNCH_MAX_ALT_M   5.0f    // m. Never got higher than this = never flew
-#define FC_STILL_BAND_M             1.0f    // m. "Not moving" = stays inside this band...
+#define FC_FALSE_LAUNCH_MAX_ALT_M   15.0f   // m. Never got higher than this = never flew. More than
+                                            // a few flights of stairs, far less than a real flight
+#define FC_STILL_BAND_M             3.0f    // m. "Not moving" = stays inside this band (wide enough
+                                            // for barometer noise in wind)...
 #define FC_STILL_TIME_MS            10000   // ms ...for this long
 #define FC_BARO_MAX_GAP_MS          500     // ms. A longer gap restarts the "not moving" timer
 
@@ -92,7 +97,7 @@ typedef struct {
 typedef struct {
     float integral;         // deg * s
     float p, i, d;          // the three terms of the last update, deg
-    int saturated;          // 1 = gimbal is at its limit
+    int saturated;          // 1 = this command is at the gimbal limit
 } PidAxis;
 
 typedef struct {
@@ -104,6 +109,7 @@ typedef struct {
 
     float altitude_m;       // above the pad
     float peak_altitude_m;
+    float last_altitude_m;  // the sample before altitude_m
     float pad_pressure_pa;  // 0 until the first good sample
 
     float tilt_deg[2];          // X, Y
@@ -115,6 +121,8 @@ typedef struct {
     uint32_t last_time_ms;
     uint32_t state_start_ms;
     uint32_t accel_time_ms;     // how long the launch/burnout condition has been true
+    uint32_t rest_time_ms;      // how long it has read about 1 g in POWERED_ASCENT
+    uint32_t imu_gap_ms;        // time since the last good IMU reading
     int below_peak_count;
     int still_started;
     uint32_t still_start_ms;
