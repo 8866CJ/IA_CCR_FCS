@@ -16,15 +16,15 @@
 // =====================================================================
 
 // --- Launch and burnout, using acceleration along the nose (+1 g sitting on the pad)
-#define FC_LAUNCH_ACCEL_G           2.0f    // g. Task spec. F15-0 gives ~2.9 g average on 500 g
+#define FC_LAUNCH_ACCEL_G           2.0f    // g. Our estimate: an F15-0 gives ~2.9 g average on 500 g
 #define FC_LAUNCH_TIME_MS           100     // ms above that before we call it a launch
-#define FC_BURNOUT_ACCEL_G          0.5f    // g. Task spec. Coasting reads 0 or negative (drag)
+#define FC_BURNOUT_ACCEL_G          0.5f    // g. Our estimate: coasting reads 0 or negative (drag)
 #define FC_BURNOUT_TIME_MS          100     // ms
 #define FC_POWERED_MAX_MS           6000    // ms. F15 burns 3.45 s. Backup exit from POWERED_ASCENT
                                             // if the pad gets shaken or the IMU dies mid-burn
 
 // --- Apogee, landing and false launch, using the barometer (10 Hz samples)
-#define FC_APOGEE_DROP_M            2.0f    // m below the highest point. Task spec
+#define FC_APOGEE_DROP_M            2.0f    // m below the highest point, well above barometer noise
 #define FC_APOGEE_SAMPLES           3       // new samples in a row
 #define FC_FALSE_LAUNCH_MAX_ALT_M   5.0f    // m. Never got higher than this = never flew
 #define FC_STILL_BAND_M             1.0f    // m. "Not moving" = stays inside this band...
