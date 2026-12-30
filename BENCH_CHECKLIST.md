@@ -24,6 +24,7 @@ Do everything here with **no motor and no pyro charges** anywhere near the board
 | PB5 | gimbal release servo (reserved, not running yet) |
 | PB6 / PB7 | I2C SCL / SDA for the IMU and barometer |
 | PC0 | status LED |
+| PA11 / PA12 | USB-C D- and D+, to download and erase the log |
 
 ## 2. First power-up
 
@@ -63,9 +64,34 @@ Do everything here with **no motor and no pyro charges** anywhere near the board
 - [ ] Shake test: a false launch starts logging, then returns to PAD_IDLE about 10 seconds after it goes still.
       Carry it up and down some stairs after the shake too, it must still get back to PAD_IDLE.
 - [ ] Unplug and replug the IMU and the barometer while running: both must come back by themselves.
-- [ ] The flash is **never erased automatically**. It holds about 27 minutes of flight, and there is no
-      tool yet to download or erase it. Both are needed before the first flight.
+- [ ] The flash is **never erased automatically**. It holds about 27 minutes of flight. Download and erase
+      it with a USB cable and the laptop program (next section) before the chip fills up.
 - [ ] Time one pass of the main loop with a scope or logic analyzer. It must stay under 10 ms.
+
+### Download and erase over USB
+
+The board's USB-C port is its own serial port (USB id `0483:5740`, named "CCR Flight Computer").
+None of this has run on real hardware yet.
+
+- [ ] Plug into the laptop: the port appears within a few seconds. Note the serial number, it must be the same
+      after unplugging and on another computer.
+- [ ] Make a log (shake test above), wait for PAD_IDLE, then download it. Download it a second time: both files
+      must be identical, and the records must decode with no skipped bytes. Note how fast it is (expect well
+      over 100 KB/s).
+- [ ] With the log still there, power cycle, then make another short log and download: the new records come
+      after the old ones.
+- [ ] Erase. The progress counts up (about 0.15 s for each 64 KB of log), the log size ends at 0, and a new
+      shake test logs again **without** restarting the board.
+- [ ] Erase again and cut the power half way. After restarting, the log is shorter and still downloads. Erase
+      once more before flying: a block that lost power half way may not hold data reliably until it has.
+- [ ] While armed, an erase is refused. After a shake test (not in PAD_IDLE yet) requests are refused.
+- [ ] Shake the board hard during a long erase: it detects a launch, the servos steer as usual, and the log
+      downloads with the records from after the erase stopped.
+- [ ] Unplug and replug USB several times while running, also in the middle of a download: the status LED and
+      radio telemetry carry on, and the port comes back every time.
+- [ ] Power from a USB charger (no computer), and from the battery with no cable: behaves the same.
+- [ ] Keep the port open in a program that never reads it: telemetry and the status LED carry on.
+- [ ] Time the main loop with the scope **while a download is running**: still a pass every 10 ms.
 
 ## 7. On the pad
 

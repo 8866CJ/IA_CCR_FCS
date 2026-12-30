@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -28,6 +29,7 @@
 #include "../../Custom_Drivers/FlightLog/FlightLog.h"
 #include "../../Custom_Drivers/RadioLink/RadioLink.h"
 #include "../../Custom_Drivers/Servo/Servo.h"
+#include "../../Custom_Drivers/UsbLog/UsbLog.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -264,14 +266,22 @@ static void count_dropped(void)
   }
 }
 
-// Writes the oldest waiting records to flash. In PAD_IDLE nothing is written,
-// so the ring keeps the last second before launch.
+// 1 = the oldest record in the ring belongs in flash. In PAD_IDLE only records left from
+// a flight do (after a false launch), so the ring keeps the last second before launch.
+static int records_waiting(void)
+{
+  const FlightRecord *oldest = LogRing_Oldest(&log_ring);
+
+  return oldest != NULL && (flight.state != PAD_IDLE || oldest->state != PAD_IDLE);
+}
+
+// Writes the oldest waiting records to flash
 static void write_log_to_flash(uint32_t loop_start_ms)
 {
-  if (flight.state == PAD_IDLE) {
-    return;
+  if (UsbLog_Erasing()) {
+    return;     // the chip is busy (a launch in the middle of an erase), the ring holds 1 s
   }
-  for (int i = 0; i < LOG_MAX_PER_LOOP && flash_working; i++) {
+  for (int i = 0; i < LOG_MAX_PER_LOOP && flash_working && records_waiting(); i++) {
     if (i > 0 && HAL_GetTick() - loop_start_ms >= LOG_BUDGET_MS) {
       break;
     }
@@ -280,9 +290,6 @@ static void write_log_to_flash(uint32_t loop_start_ms)
     if (!settings_pending) {
       data = LogRing_Oldest(&log_ring);
       length = sizeof(FlightRecord);
-      if (data == NULL) {
-        break;
-      }
     }
 
     if (W25Q_LogData(&flash, data, length) == HAL_OK) {
@@ -364,6 +371,28 @@ static void send_telemetry(void)
   RadioLink_SendTelemetry(&t);
 }
 
+// 1 = there is space for another record
+static int flash_has_room(void)
+{
+  return flash.next_log_address + sizeof(FlightRecord) + 1 <= W25Q_TOTAL_SIZE;
+}
+
+// Download and erase over USB. Does nothing much unless a computer is asking.
+static void service_usb(void)
+{
+  UsbLogStatus status;
+
+  status.state = (uint8_t)flight.state;
+  status.flags = status_flags();
+  status.landed = flight.landed;
+  status.armed = flight.armed;
+  status.log_waiting = flash_working && records_waiting();
+  if (UsbLog_Service(&status)) {    // an erase ended: log to the chip (again)
+    flash_working = UsbLog_ChipWorking() && flash_has_room();
+    flash_fails = 0;
+  }
+}
+
 // Slow blink = all sensors and flash ok, fast blink = something failed
 static void update_status_led(void)
 {
@@ -407,6 +436,7 @@ int main(void)
   MX_SPI1_Init();
   MX_TIM3_Init();
   MX_USART2_UART_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
   // Centre the gimbal first. The release servo (TIM3 CH2) is deliberately not started.
   Servo_Start(&servo_x);
@@ -416,8 +446,9 @@ int main(void)
   RadioLink_Init(&huart2);
 
   // A missing or full flash chip is not fatal, we just fly without logging
-  flash_working = W25Q_Init(&flash) == HAL_OK
-      && flash.next_log_address + sizeof(FlightRecord) + 1 <= W25Q_TOTAL_SIZE;
+  int flash_found = W25Q_Init(&flash) == HAL_OK;
+  flash_working = flash_found && flash_has_room();
+  UsbLog_Init(&flash, flash_found);     // a full chip can still be downloaded and erased
 
   start_imu();
   start_barometer();
@@ -435,6 +466,10 @@ int main(void)
     /* USER CODE BEGIN 3 */
     uint32_t now = HAL_GetTick();
     if ((int32_t)(now - next_loop_ms) < 0) {
+      // spare time makes downloads fast. Not in the last millisecond, so no pass starts late.
+      if (next_loop_ms - now > 1) {
+        service_usb();
+      }
       continue;
     }
     next_loop_ms += LOOP_MS;
@@ -487,6 +522,7 @@ int main(void)
     if (++loop_count % TELEMETRY_EVERY == 0) {
       send_telemetry();
     }
+    service_usb();
     update_status_led();
     retry_broken_sensors();
   }

@@ -19,7 +19,6 @@
 #define SPI_TIMEOUT             10      // plenty for 4 KB at 8 MBits/s, short enough to use in flight
 #define PAGE_WRITE_TIMEOUT      5
 #define SECTOR_ERASE_TIMEOUT    500
-#define BLOCK_ERASE_TIMEOUT     2500
 #define CHIP_ERASE_TIMEOUT      200000
 
 
@@ -179,8 +178,8 @@ HAL_StatusTypeDef W25Q_WriteData(W25Q_Handle *flash, uint32_t address, const uin
     return HAL_OK;
 }
 
-// Shared code for sector and block erase
-static HAL_StatusTypeDef erase_area(W25Q_Handle *flash, uint8_t command, uint32_t address, uint32_t timeout_ms)
+// Tells the chip to erase. It works on that by itself after this returns.
+static HAL_StatusTypeDef start_erase(W25Q_Handle *flash, uint8_t command, uint32_t address)
 {
     if (!is_valid_range(address, 1)) {
         return HAL_ERROR;
@@ -192,11 +191,31 @@ static HAL_StatusTypeDef erase_area(W25Q_Handle *flash, uint8_t command, uint32_
     chip_select(flash);
     HAL_StatusTypeDef result = send_command_with_address(flash, command, address);
     chip_deselect(flash);
+    return result;
+}
 
+// Shared code for sector and block erase
+static HAL_StatusTypeDef erase_area(W25Q_Handle *flash, uint8_t command, uint32_t address, uint32_t timeout_ms)
+{
+    HAL_StatusTypeDef result = start_erase(flash, command, address);
     if (result != HAL_OK) {
         return result;
     }
     return wait_until_ready(flash, timeout_ms);
+}
+
+HAL_StatusTypeDef W25Q_StartBlockErase(W25Q_Handle *flash, uint32_t address)
+{
+    return start_erase(flash, CMD_BLOCK_ERASE, address);
+}
+
+HAL_StatusTypeDef W25Q_IsBusy(W25Q_Handle *flash, int *busy)
+{
+    uint8_t status = 0;
+    HAL_StatusTypeDef result = read_status(flash, &status);
+
+    *busy = (status & STATUS_BUSY) != 0;
+    return result;
 }
 
 HAL_StatusTypeDef W25Q_EraseSector(W25Q_Handle *flash, uint32_t address)
@@ -206,7 +225,7 @@ HAL_StatusTypeDef W25Q_EraseSector(W25Q_Handle *flash, uint32_t address)
 
 HAL_StatusTypeDef W25Q_EraseBlock(W25Q_Handle *flash, uint32_t address)
 {
-    return erase_area(flash, CMD_BLOCK_ERASE, address, BLOCK_ERASE_TIMEOUT);
+    return erase_area(flash, CMD_BLOCK_ERASE, address, W25Q_BLOCK_ERASE_TIMEOUT);
 }
 
 HAL_StatusTypeDef W25Q_EraseChip(W25Q_Handle *flash)
@@ -232,6 +251,39 @@ static HAL_StatusTypeDef find_last_written_byte(W25Q_Handle *flash, uint32_t pag
     *last_byte = W25Q_PAGE_SIZE - 1;
     while (*last_byte >= 0 && page_data[*last_byte] == 0xFF) {
         (*last_byte)--;
+    }
+    return HAL_OK;
+}
+
+// A power cut in the middle of a block erase can leave old bytes after empty pages. New
+// data must go after them, because flash can't be written over. So look through the rest
+// of the block for anything written, and as long as there is something, carry on. (New
+// data that went past such a gap is found the same way.) Takes ~30 ms.
+static HAL_StatusTypeDef skip_leftovers(W25Q_Handle *flash, uint32_t first_empty_page)
+{
+    uint32_t pages_per_block = W25Q_BLOCK_SIZE / W25Q_PAGE_SIZE;
+    uint32_t from = first_empty_page + 1;
+    int last_byte;
+
+    while (from < W25Q_TOTAL_PAGES) {
+        // from the first page of the following block, backwards down to "from"
+        uint32_t page = (from / pages_per_block + 1) * pages_per_block;
+        if (page >= W25Q_TOTAL_PAGES) {
+            page = W25Q_TOTAL_PAGES - 1;
+        }
+        for (; page >= from; page--) {
+            if (find_last_written_byte(flash, page, &last_byte) != HAL_OK) {
+                return HAL_ERROR;
+            }
+            if (last_byte >= 0) {
+                break;
+            }
+        }
+        if (page < from) {
+            break;      // nothing more
+        }
+        flash->next_log_address = page * W25Q_PAGE_SIZE + last_byte + 1;
+        from = page + 1;
     }
     return HAL_OK;
 }
@@ -265,15 +317,14 @@ static HAL_StatusTypeDef find_end_of_log(W25Q_Handle *flash)
 
     if (low == 0) {
         flash->next_log_address = 0;    // nothing logged yet
-        return HAL_OK;
+    } else {
+        // "low" is the first empty page, so the log ends inside the page before it
+        if (find_last_written_byte(flash, low - 1, &last_byte) != HAL_OK) {
+            return HAL_ERROR;
+        }
+        flash->next_log_address = (low - 1) * W25Q_PAGE_SIZE + last_byte + 1;
     }
-
-    // "low" is the first empty page, so the log ends inside the page before it
-    if (find_last_written_byte(flash, low - 1, &last_byte) != HAL_OK) {
-        return HAL_ERROR;
-    }
-    flash->next_log_address = (low - 1) * W25Q_PAGE_SIZE + last_byte + 1;
-    return HAL_OK;
+    return skip_leftovers(flash, low);
 }
 
 HAL_StatusTypeDef W25Q_Init(W25Q_Handle *flash)
@@ -282,7 +333,7 @@ HAL_StatusTypeDef W25Q_Init(W25Q_Handle *flash)
 
     // If the board reset in the middle of an erase, give the chip time to finish.
     // (If the chip isn't connected this also stops us from waiting forever.)
-    if (wait_until_ready(flash, BLOCK_ERASE_TIMEOUT) != HAL_OK) {
+    if (wait_until_ready(flash, W25Q_BLOCK_ERASE_TIMEOUT) != HAL_OK) {
         return HAL_ERROR;
     }
 

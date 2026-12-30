@@ -87,6 +87,7 @@
 
 #define W25Q_EXPECTED_ID    0xEF4018            // manufacturer + chip ID for the W25Q128JV
 #define W25Q_MAX_LOG_ENTRY  254                 // biggest chunk of data W25Q_LogData() takes
+#define W25Q_BLOCK_ERASE_TIMEOUT 2500           // ms, a little over the datasheet's worst case
 
 typedef struct {
     SPI_HandleTypeDef *spi;         // e.g. &hspi1
@@ -113,6 +114,11 @@ HAL_StatusTypeDef W25Q_WriteData(W25Q_Handle *flash, uint32_t address, const uin
 HAL_StatusTypeDef W25Q_EraseSector(W25Q_Handle *flash, uint32_t address);   // 4 KB, takes up to ~0.4 s
 HAL_StatusTypeDef W25Q_EraseBlock(W25Q_Handle *flash, uint32_t address);    // 64 KB, takes up to ~2 s
 HAL_StatusTypeDef W25Q_EraseChip(W25Q_Handle *flash);                       // everything, takes up to ~200 s
+
+// The same 64 KB block erase without the waiting: start it, then ask W25Q_IsBusy() until
+// busy is 0. Until then the chip must not be read, written or erased.
+HAL_StatusTypeDef W25Q_StartBlockErase(W25Q_Handle *flash, uint32_t address);
+HAL_StatusTypeDef W25Q_IsBusy(W25Q_Handle *flash, int *busy);
 
 // Adds an entry (1 to 254 bytes) to the end of the log
 HAL_StatusTypeDef W25Q_LogData(W25Q_Handle *flash, const void *data, uint32_t length);
