@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <string.h>
 #include "../../Custom_Drivers/LSM6DS3TR/LSM6DS3TR.h"
 #include "../../Custom_Drivers/BMP581/BMP581.h"
 #include "../../Custom_Drivers/W25Q128JVSIQ/W25Q128JVSIQ.h"
@@ -39,6 +40,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define LSM6DS3TR_I2C_ADDRESS 0x6A  // 7 bit, SA0 is tied low on the board
 #define LOOP_MS             10      // 100 Hz
 #define TELEMETRY_EVERY     5       // loops, 20 Hz
 #define IMU_FAIL_LIMIT      5       // failed reads in a row before we stop asking
@@ -46,6 +48,9 @@
 #define BARO_SILENT_MS      500     // no new sample for this long = broken
 #define SENSOR_RETRY_MS     2000    // restart a broken sensor this often, never while steering
 #define QUICK_RETRY_LOOPS   10      // just try to read a broken sensor again, any time
+#define IMU_TIMEOUT_MS      5       // short, so a bad bus can't stall the flight loop
+#define GYRO_ZERO_SAMPLES   200     // at 416 Hz, about half a second with the discarded ones
+#define GYRO_ZERO_SPREAD    2.0f    // deg/s. Readings further apart than this = not sitting still
 #define I2C_BUSY_MAX_MS     2       // bus busy for longer than this = stuck, reset it
 #define LOG_MAX_PER_LOOP    3       // flash writes per loop while catching up
 #define LOG_BUDGET_MS       3       // no extra writes once the loop has taken this long, so even
@@ -68,7 +73,15 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-static LSM6DS3TR_t imu;
+static LSM6DS3_t imu;
+// Slower than LSM6DS3_ROCKET_CONFIG on purpose: we read at 100 Hz, and 416 Hz makes the chip's
+// own filters cut more motor vibration (accel 46 Hz). INT1 goes to PC5, but we poll instead.
+static const LSM6DS3_Config_t imu_config = {
+  .accel_odr = LSM6DS3_ODR_416, .accel_fs = LSM6DS3_XL_16G,
+  .accel_lpf2 = true, .accel_lpf2_cutoff = LSM6DS3_LPF2_ODR_9,
+  .gyro_odr = LSM6DS3_ODR_416, .gyro_fs = LSM6DS3_G_2000DPS,
+  .int1_drdy = true
+};
 static BMP581_t barometer;
 static W25Q_Handle flash = { &hspi1, FLASH_CS_GPIO_Port, FLASH_CS_Pin, 0 };
 static const Servo_t servo_x = { &htim3, TIM_CHANNEL_3, SERVO_X_CENTER_US, SERVO_X_US_PER_DEG,
@@ -153,8 +166,25 @@ static int i2c_ready(void)
 
 static void start_imu(void)
 {
-  imu_working = LSM6DS3TR_Init(&imu, &hi2c1) == HAL_OK;
+  float gyro_zero[3];
+
+  // Init clears the gyro zero. Keep the one from power-up when restarting the IMU later
+  memcpy(gyro_zero, imu.gyro_bias, sizeof(gyro_zero));
+  imu_working = LSM6DS3_Init(&imu, &hi2c1, LSM6DS3TR_I2C_ADDRESS, &imu_config) == LSM6DS3_OK;
+  memcpy(imu.gyro_bias, gyro_zero, sizeof(gyro_zero));
+  imu.timeout_ms = IMU_TIMEOUT_MS;
   imu_fails = 0;
+}
+
+// Fails if there is no NEW sample (for example the chip lost power and reset itself),
+// so old values are never mistaken for fresh ones
+static int get_imu_sample(LSM6DS3_Data_t *sample)
+{
+  bool accel_new = false;
+  bool gyro_new = false;
+
+  return LSM6DS3_DataReady(&imu, &accel_new, &gyro_new) == LSM6DS3_OK && accel_new && gyro_new
+      && LSM6DS3_ReadData(&imu, sample) == LSM6DS3_OK;
 }
 
 static int try_barometer(uint8_t address)
@@ -172,14 +202,15 @@ static void start_barometer(void)
 
 static void read_imu(void)
 {
-  float accel[3];
-  float gyro[3];
+  LSM6DS3_Data_t sample;
 
   inputs.imu_ok = 0;
   if (!imu_working && loop_count % QUICK_RETRY_LOOPS != 0) {
     return;
   }
-  if (i2c_ready() && LSM6DS3TR_ReadAccel(&imu, accel) == HAL_OK && LSM6DS3TR_ReadGyro(&imu, gyro) == HAL_OK) {
+  if (i2c_ready() && get_imu_sample(&sample)) {
+    const float accel[3] = { sample.ax, sample.ay, sample.az };
+    const float gyro[3] = { sample.gx, sample.gy, sample.gz };
     FlightControl_MapImuAxes(accel, inputs.accel_g);
     FlightControl_MapImuAxes(gyro, inputs.gyro_dps);
     inputs.imu_ok = 1;
@@ -237,7 +268,9 @@ static void retry_broken_sensors(void)
   if (!i2c_ready()) {
     return;                 // still stuck, don't waste time on both sensors
   }
-  if (!imu_working) {
+  // LSM6DS3_Init waits 20 ms before it notices a missing chip, so ask for its ID first
+  uint8_t id;
+  if (!imu_working && LSM6DS3_ReadRegs(&imu, LSM6DS3_REG_WHO_AM_I, &id, 1) == LSM6DS3_OK) {
     start_imu();
   }
   if (!baro_working) {
@@ -451,6 +484,10 @@ int main(void)
   UsbLog_Init(&flash, flash_found);     // a full chip can still be downloaded and erased
 
   start_imu();
+  if (imu_working) {
+    // Only here, never in flight: it blocks. If the rocket is moving the zero stays at 0
+    LSM6DS3_CalibrateGyro(&imu, GYRO_ZERO_SAMPLES, GYRO_ZERO_SPREAD);
+  }
   start_barometer();
 
   uint32_t next_loop_ms = HAL_GetTick();
@@ -774,6 +811,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(FLASH_CS_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : IMU_INT1_Pin IMU_INT2_Pin BARO_INT_Pin */
+  GPIO_InitStruct.Pin = IMU_INT1_Pin|IMU_INT2_Pin|BARO_INT_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 

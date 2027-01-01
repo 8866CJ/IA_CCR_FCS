@@ -24,6 +24,8 @@ Do everything here with **no motor and no pyro charges** anywhere near the board
 | PB5 | gimbal release servo (reserved, not running yet) |
 | PB6 / PB7 | I2C SCL / SDA for the IMU and barometer |
 | PC0 | status LED |
+| PC5 / PC6 | IMU INT1 / INT2 (inputs, not used by the code yet) |
+| PC7 | barometer INT (input, not used by the code yet) |
 | PA11 / PA12 | USB-C D- and D+, to download and erase the log |
 
 ## 2. First power-up
@@ -36,6 +38,8 @@ Do everything here with **no motor and no pyro charges** anywhere near the board
 
 - [ ] Rocket pointing nose up and still: Z acceleration reads about +1 g, X and Y about 0.
       If not, fix the `FC_IMU_...` settings in `FlightControl.h`.
+- [ ] Gyro zero: power up with the rocket **still** for the first second, every gyro value then reads within about
+      0.5 deg/s of 0. Power up while moving it: it starts anyway, just without the zero.
 - [ ] Turn the rocket about each axis by hand: the matching gyro value moves, and its sign follows the right-hand rule.
 - [ ] Altitude reads about 0 m, and goes up by about 2 to 3 m one floor up. Do this soon after power-up,
       because the pad altitude slowly re-zeroes in PAD_IDLE.

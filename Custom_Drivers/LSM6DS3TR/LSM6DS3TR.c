@@ -1,121 +1,294 @@
 #include "LSM6DS3TR.h"
+#include "main.h"
+#include <string.h>
 
-// Registers and values, checked against the LSM6DS3TR-C datasheet (DocID030071)
-// and ST's official driver (github.com/STMicroelectronics/lsm6ds3tr-c-pid)
-#define REG_WHO_AM_I        0x0F
-#define REG_CTRL1_XL        0x10    // accel rate and range
-#define REG_CTRL2_G         0x11    // gyro rate and range
-#define REG_CTRL3_C         0x12
-#define REG_CTRL4_C         0x13
-#define REG_CTRL6_C         0x15
-#define REG_CTRL8_XL        0x17    // accel filter
-#define REG_STATUS          0x1E
-#define REG_OUTX_L_G        0x22    // gyro X low byte, then X high, Y, Z
-#define REG_OUTX_L_XL       0x28    // accel X low byte, then X high, Y, Z
+#define DEFAULT_TIMEOUT_MS 10u
 
-#define WHO_AM_I_VALUE      0x6A
-#define CTRL3_SW_RESET      0x01
-#define CTRL3_BDU_IF_INC    0x44    // don't update a value mid-read, auto-increment address
-#define CTRL1_416HZ_16G     0x64
-#define CTRL8_LPF2_ODR_9    0xC8    // LPF2 on, ODR/9, low noise input
-#define CTRL2_416HZ_2000DPS 0x6C
-#define CTRL4_GYRO_LPF1_ON  0x02
-#define CTRL6_GYRO_FTYPE_2  0x02
-#define STATUS_ACCEL_NEW    0x01
-#define STATUS_GYRO_NEW     0x02
 
-#define ACCEL_G_PER_LSB     0.000488f   // 0.488 mg/LSB at +/-16 g
-#define GYRO_DPS_PER_LSB    0.070f      // 70 mdps/LSB at +/-2000 deg/s
+#define CTRL3_SW_RESET (1u << 0)
+#define CTRL3_IF_INC (1u << 2)
+#define CTRL3_BDU (1u << 6)
 
-#define BOOT_TIME_MS        20      // datasheet: 15 ms boot after power-up
-#define GYRO_START_MS       100     // app note: gyro needs 70 ms + a few samples
-#define I2C_TIMEOUT_MS      5       // short, so a bad bus can't stall the flight loop
+#define CTRL4_DRDY_MASK (1u << 3)
+#define CTRL4_I2C_DIS (1u << 2)
 
-static HAL_StatusTypeDef read_registers(LSM6DS3TR_t *imu, uint8_t reg, uint8_t *data, uint16_t length)
+#define STATUS_XLDA (1u << 0)
+#define STATUS_GDA (1u << 1)
+
+/* Bus layer */
+#if LSM6DS3_BUS == LSM6DS3_BUS_SPI
+
+static inline void cs_low(LSM6DS3_t *d) { HAL_GPIO_WritePin(d->cs_port, d->cs_pin, GPIO_PIN_RESET); }
+static inline void cs_high(LSM6DS3_t *d) { HAL_GPIO_WritePin(d->cs_port, d->cs_pin, GPIO_PIN_SET); }
+
+LSM6DS3_Status LSM6DS3_ReadRegs(LSM6DS3_t *d, uint8_t reg, uint8_t *buf, uint16_t len)
 {
-    return HAL_I2C_Mem_Read(imu->hi2c, LSM6DS3TR_I2C_ADDRESS << 1, reg,
-                            I2C_MEMADD_SIZE_8BIT, data, length, I2C_TIMEOUT_MS);
+uint8_t cmd = reg | 0x80u; /* bit7 = 1 -> read */
+LSM6DS3_Status st = LSM6DS3_OK;
+
+cs_low(d);
+if (HAL_SPI_Transmit(d->hspi, &cmd, 1, d->timeout_ms) != HAL_OK ||
+HAL_SPI_Receive(d->hspi, buf, len, d->timeout_ms) != HAL_OK) {
+st = LSM6DS3_ERR_BUS;
+}
+cs_high(d);
+return st;
 }
 
-static HAL_StatusTypeDef write_register(LSM6DS3TR_t *imu, uint8_t reg, uint8_t value)
+LSM6DS3_Status LSM6DS3_WriteReg(LSM6DS3_t *d, uint8_t reg, uint8_t val)
 {
-    return HAL_I2C_Mem_Write(imu->hi2c, LSM6DS3TR_I2C_ADDRESS << 1, reg,
-                             I2C_MEMADD_SIZE_8BIT, &value, 1, I2C_TIMEOUT_MS);
+uint8_t tx[2] = { (uint8_t)(reg & 0x7Fu), val }; /* bit7 = 0 -> write */
+LSM6DS3_Status st = LSM6DS3_OK;
+
+cs_low(d);
+if (HAL_SPI_Transmit(d->hspi, tx, 2, d->timeout_ms) != HAL_OK) {
+st = LSM6DS3_ERR_BUS;
+}
+cs_high(d);
+return st;
 }
 
-HAL_StatusTypeDef LSM6DS3TR_Init(LSM6DS3TR_t *imu, I2C_HandleTypeDef *hi2c)
+#else
+
+LSM6DS3_Status LSM6DS3_ReadRegs(LSM6DS3_t *d, uint8_t reg, uint8_t *buf, uint16_t len)
 {
-    static const uint8_t settings[][2] = {
-        { REG_CTRL3_C,  CTRL3_BDU_IF_INC },
-        { REG_CTRL1_XL, CTRL1_416HZ_16G },
-        { REG_CTRL8_XL, CTRL8_LPF2_ODR_9 },
-        { REG_CTRL4_C,  CTRL4_GYRO_LPF1_ON },
-        { REG_CTRL6_C,  CTRL6_GYRO_FTYPE_2 },
-        { REG_CTRL2_G,  CTRL2_416HZ_2000DPS },
-    };
-    uint8_t value = 0;
-
-    imu->hi2c = hi2c;
-
-    while (HAL_GetTick() < BOOT_TIME_MS) {
-        // only waits right after power-up
-    }
-
-    if (read_registers(imu, REG_WHO_AM_I, &value, 1) != HAL_OK || value != WHO_AM_I_VALUE) {
-        return HAL_ERROR;
-    }
-
-    // Software reset so leftover settings from before a board reset are gone.
-    // App note AN5130 reset flow: gyro off, accel on, then reset. The reset bit
-    // clears itself when done (about 50 us).
-    if (write_register(imu, REG_CTRL2_G, 0) != HAL_OK
-            || write_register(imu, REG_CTRL1_XL, CTRL1_416HZ_16G) != HAL_OK
-            || write_register(imu, REG_CTRL3_C, CTRL3_SW_RESET) != HAL_OK) {
-        return HAL_ERROR;
-    }
-    int tries = 0;
-    do {
-        HAL_Delay(1);
-        if (read_registers(imu, REG_CTRL3_C, &value, 1) != HAL_OK || ++tries > 10) {
-            return HAL_ERROR;
-        }
-    } while (value & CTRL3_SW_RESET);
-
-    for (unsigned i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
-        if (write_register(imu, settings[i][0], settings[i][1]) != HAL_OK) {
-            return HAL_ERROR;
-        }
-    }
-
-    HAL_Delay(GYRO_START_MS);
-    return HAL_OK;
+if (HAL_I2C_Mem_Read(d->hi2c, (uint16_t)(d->addr << 1), reg,
+I2C_MEMADD_SIZE_8BIT, buf, len, d->timeout_ms) != HAL_OK) {
+return LSM6DS3_ERR_BUS;
+}
+return LSM6DS3_OK;
 }
 
-// Reads three 16 bit values (low byte first) and converts them
-static HAL_StatusTypeDef read_vector(LSM6DS3TR_t *imu, uint8_t new_data_bit, uint8_t reg,
-                                     float scale, float out[3])
+LSM6DS3_Status LSM6DS3_WriteReg(LSM6DS3_t *d, uint8_t reg, uint8_t val)
 {
-    uint8_t status = 0;
-    uint8_t data[6];
-
-    if (read_registers(imu, REG_STATUS, &status, 1) != HAL_OK || (status & new_data_bit) == 0) {
-        return HAL_ERROR;
-    }
-    if (read_registers(imu, reg, data, sizeof(data)) != HAL_OK) {
-        return HAL_ERROR;
-    }
-    for (int i = 0; i < 3; i++) {
-        out[i] = (float)(int16_t)(data[2 * i] | (data[2 * i + 1] << 8)) * scale;
-    }
-    return HAL_OK;
+if (HAL_I2C_Mem_Write(d->hi2c, (uint16_t)(d->addr << 1), reg,
+I2C_MEMADD_SIZE_8BIT, &val, 1, d->timeout_ms) != HAL_OK) {
+return LSM6DS3_ERR_BUS;
+}
+return LSM6DS3_OK;
 }
 
-HAL_StatusTypeDef LSM6DS3TR_ReadAccel(LSM6DS3TR_t *imu, float accel_g[3])
+#endif
+
+
+static LSM6DS3_Status write_verify(LSM6DS3_t *d, uint8_t reg, uint8_t val)
 {
-    return read_vector(imu, STATUS_ACCEL_NEW, REG_OUTX_L_XL, ACCEL_G_PER_LSB, accel_g);
+uint8_t rb = 0;
+LSM6DS3_Status st = LSM6DS3_WriteReg(d, reg, val);
+if (st != LSM6DS3_OK) return st;
+st = LSM6DS3_ReadRegs(d, reg, &rb, 1);
+if (st != LSM6DS3_OK) return st;
+return (rb == val) ? LSM6DS3_OK : LSM6DS3_ERR_VERIFY;
 }
 
-HAL_StatusTypeDef LSM6DS3TR_ReadGyro(LSM6DS3TR_t *imu, float gyro_dps[3])
+#define TRY(x) do { LSM6DS3_Status _s = (x); if (_s != LSM6DS3_OK) return _s; } while (0)
+
+/* Helpers */
+static float accel_sens_g_per_lsb(LSM6DS3_XL_FS_t fs)
 {
-    return read_vector(imu, STATUS_GYRO_NEW, REG_OUTX_L_G, GYRO_DPS_PER_LSB, gyro_dps);
+switch (fs) {
+case LSM6DS3_XL_2G: return 0.061f / 1000.0f;
+case LSM6DS3_XL_4G: return 0.122f / 1000.0f;
+case LSM6DS3_XL_8G: return 0.244f / 1000.0f;
+case LSM6DS3_XL_16G: return 0.488f / 1000.0f;
+default: return 0.488f / 1000.0f;
 }
+}
+
+static float gyro_sens_dps_per_lsb(LSM6DS3_G_FS_t fs)
+{
+switch (fs) {
+case LSM6DS3_G_245DPS: return 8.75f / 1000.0f;
+case LSM6DS3_G_500DPS: return 17.5f / 1000.0f;
+case LSM6DS3_G_1000DPS: return 35.0f / 1000.0f;
+case LSM6DS3_G_2000DPS: return 70.0f / 1000.0f;
+default: return 70.0f / 1000.0f;
+}
+}
+
+/* Init */
+static LSM6DS3_Status init_common(LSM6DS3_t *d, const LSM6DS3_Config_t *cfg)
+{
+uint8_t v = 0;
+
+if (cfg == NULL) return LSM6DS3_ERR_PARAM;
+d->timeout_ms = DEFAULT_TIMEOUT_MS;
+memset(d->gyro_bias, 0, sizeof(d->gyro_bias));
+
+HAL_Delay(20);
+
+
+TRY(LSM6DS3_ReadRegs(d, LSM6DS3_REG_WHO_AM_I, &d->who_am_i, 1));
+if (d->who_am_i != LSM6DS3_ID_DS3 && d->who_am_i != LSM6DS3_ID_DS3_C) {
+return LSM6DS3_ERR_ID;
+}
+
+
+TRY(LSM6DS3_WriteReg(d, LSM6DS3_REG_CTRL3_C, CTRL3_SW_RESET));
+uint32_t t0 = HAL_GetTick();
+do {
+HAL_Delay(1);
+TRY(LSM6DS3_ReadRegs(d, LSM6DS3_REG_CTRL3_C, &v, 1));
+if ((HAL_GetTick() - t0) > 50u) return LSM6DS3_ERR_TIMEOUT;
+} while (v & CTRL3_SW_RESET);
+
+
+TRY(write_verify(d, LSM6DS3_REG_CTRL3_C, CTRL3_BDU | CTRL3_IF_INC));
+
+
+uint8_t ctrl4 = CTRL4_DRDY_MASK;
+#if LSM6DS3_BUS == LSM6DS3_BUS_SPI
+ctrl4 |= CTRL4_I2C_DIS;
+#endif
+TRY(write_verify(d, LSM6DS3_REG_CTRL4_C, ctrl4));
+
+TRY(write_verify(d, LSM6DS3_REG_CTRL6_C, 0x00));
+TRY(write_verify(d, LSM6DS3_REG_CTRL7_G, 0x00));
+
+
+uint8_t ctrl8 = 0x00;
+if (cfg->accel_lpf2) {
+ctrl8 = (uint8_t)(0x80u | ((uint8_t)cfg->accel_lpf2_cutoff << 5));
+}
+TRY(write_verify(d, LSM6DS3_REG_CTRL8_XL, ctrl8));
+
+
+TRY(write_verify(d, LSM6DS3_REG_INT1_CTRL, cfg->int1_drdy ? 0x03 : 0x00));
+
+TRY(write_verify(d, LSM6DS3_REG_CTRL1_XL,
+(uint8_t)(((uint8_t)cfg->accel_odr << 4) | (uint8_t)cfg->accel_fs)));
+TRY(write_verify(d, LSM6DS3_REG_CTRL2_G,
+(uint8_t)(((uint8_t)cfg->gyro_odr << 4) | (uint8_t)cfg->gyro_fs)));
+
+d->accel_sens = accel_sens_g_per_lsb(cfg->accel_fs);
+d->gyro_sens = gyro_sens_dps_per_lsb(cfg->gyro_fs);
+
+
+HAL_Delay(100);
+uint8_t dummy[12];
+(void)LSM6DS3_ReadRegs(d, LSM6DS3_REG_OUTX_L_G, dummy, sizeof(dummy));
+
+return LSM6DS3_OK;
+}
+
+#if LSM6DS3_BUS == LSM6DS3_BUS_SPI
+LSM6DS3_Status LSM6DS3_Init(LSM6DS3_t *d, SPI_HandleTypeDef *hspi,
+GPIO_TypeDef *cs_port, uint16_t cs_pin,
+const LSM6DS3_Config_t *cfg)
+{
+if (!d || !hspi || !cs_port) return LSM6DS3_ERR_PARAM;
+d->hspi = hspi;
+d->cs_port = cs_port;
+d->cs_pin = cs_pin;
+d->timeout_ms = DEFAULT_TIMEOUT_MS;
+cs_high(d);
+HAL_Delay(1);
+return init_common(d, cfg);
+}
+#else
+LSM6DS3_Status LSM6DS3_Init(LSM6DS3_t *d, I2C_HandleTypeDef *hi2c,
+uint8_t addr7, const LSM6DS3_Config_t *cfg)
+{
+if (!d || !hi2c) return LSM6DS3_ERR_PARAM;
+d->hi2c = hi2c;
+d->addr = addr7;
+d->timeout_ms = DEFAULT_TIMEOUT_MS;
+return init_common(d, cfg);
+}
+#endif
+
+/* Data access */
+LSM6DS3_Status LSM6DS3_DataReady(LSM6DS3_t *d, bool *accel_rdy, bool *gyro_rdy)
+{
+uint8_t s = 0;
+TRY(LSM6DS3_ReadRegs(d, LSM6DS3_REG_STATUS, &s, 1));
+if (accel_rdy) *accel_rdy = (s & STATUS_XLDA) != 0;
+if (gyro_rdy) *gyro_rdy = (s & STATUS_GDA) != 0;
+return LSM6DS3_OK;
+}
+
+
+LSM6DS3_Status LSM6DS3_ReadRaw(LSM6DS3_t *d, LSM6DS3_Raw_t *raw)
+{
+uint8_t b[12];
+TRY(LSM6DS3_ReadRegs(d, LSM6DS3_REG_OUTX_L_G, b, sizeof(b)));
+
+raw->gx = (int16_t)((uint16_t)b[1] << 8 | b[0]);
+raw->gy = (int16_t)((uint16_t)b[3] << 8 | b[2]);
+raw->gz = (int16_t)((uint16_t)b[5] << 8 | b[4]);
+raw->ax = (int16_t)((uint16_t)b[7] << 8 | b[6]);
+raw->ay = (int16_t)((uint16_t)b[9] << 8 | b[8]);
+raw->az = (int16_t)((uint16_t)b[11] << 8 | b[10]);
+return LSM6DS3_OK;
+}
+
+LSM6DS3_Status LSM6DS3_ReadData(LSM6DS3_t *d, LSM6DS3_Data_t *out)
+{
+LSM6DS3_Raw_t r;
+TRY(LSM6DS3_ReadRaw(d, &r));
+
+out->ax = (float)r.ax * d->accel_sens;
+out->ay = (float)r.ay * d->accel_sens;
+out->az = (float)r.az * d->accel_sens;
+out->gx = (float)r.gx * d->gyro_sens - d->gyro_bias[0];
+out->gy = (float)r.gy * d->gyro_sens - d->gyro_bias[1];
+out->gz = (float)r.gz * d->gyro_sens - d->gyro_bias[2];
+return LSM6DS3_OK;
+}
+
+LSM6DS3_Status LSM6DS3_ReadTemperature(LSM6DS3_t *d, float *deg_c)
+{
+uint8_t b[2];
+TRY(LSM6DS3_ReadRegs(d, LSM6DS3_REG_OUT_TEMP_L, b, 2));
+int16_t raw = (int16_t)((uint16_t)b[1] << 8 | b[0]);
+*deg_c = 25.0f + (float)raw / 16.0f; /* 16 LSB/degC, 0 LSB = 25 degC */
+return LSM6DS3_OK;
+}
+
+/* Gyro calibration */
+LSM6DS3_Status LSM6DS3_CalibrateGyro(LSM6DS3_t *d, uint16_t samples, float max_spread_dps)
+{
+if (samples < 16) return LSM6DS3_ERR_PARAM;
+
+int64_t sum[3] = {0, 0, 0};
+int16_t mn[3] = { INT16_MAX, INT16_MAX, INT16_MAX };
+int16_t mx[3] = { INT16_MIN, INT16_MIN, INT16_MIN };
+const uint16_t discard = 20;
+
+d->gyro_bias[0] = d->gyro_bias[1] = d->gyro_bias[2] = 0.0f;
+
+for (uint32_t i = 0; i < (uint32_t)samples + discard; i++) {
+
+uint32_t t0 = HAL_GetTick();
+for (;;) {
+bool xl = false, g = false;
+TRY(LSM6DS3_DataReady(d, &xl, &g));
+if (g) break;
+if ((HAL_GetTick() - t0) > 100u) return LSM6DS3_ERR_TIMEOUT;
+}
+
+LSM6DS3_Raw_t r;
+TRY(LSM6DS3_ReadRaw(d, &r));
+if (i < discard) continue;
+
+int16_t v[3] = { r.gx, r.gy, r.gz };
+for (int k = 0; k < 3; k++) {
+sum[k] += v[k];
+if (v[k] < mn[k]) mn[k] = v[k];
+if (v[k] > mx[k]) mx[k] = v[k];
+}
+}
+
+
+for (int k = 0; k < 3; k++) {
+float spread = (float)(mx[k] - mn[k]) * d->gyro_sens;
+if (spread > max_spread_dps) return LSM6DS3_ERR_NOT_STILL;
+}
+
+for (int k = 0; k < 3; k++) {
+d->gyro_bias[k] = ((float)sum[k] / (float)samples) * d->gyro_sens;
+}
+return LSM6DS3_OK;
+}
+
+
