@@ -18,44 +18,64 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <string.h>
-#include "../../Custom_Drivers/LSM6DS3TR/LSM6DS3TR.h"
-#include "../../Custom_Drivers/BMP581/BMP581.h"
-#include "../../Custom_Drivers/W25Q128JVSIQ/W25Q128JVSIQ.h"
-#include "../../Custom_Drivers/FlightControl/FlightControl.h"
-#include "../../Custom_Drivers/FlightLog/FlightLog.h"
-#include "../../Custom_Drivers/RadioLink/RadioLink.h"
+#include <math.h>
+#include "../../Custom_Drivers/Sensors/Sensors.h"
+#include "../../Custom_Drivers/PID/PID.h"
 #include "../../Custom_Drivers/Servo/Servo.h"
-#include "../../Custom_Drivers/UsbLog/UsbLog.h"
+#include "../../Custom_Drivers/Telemetry/Telemetry.h"
+#include "../../Custom_Drivers/W25Q128JVSIQ/W25Q128JVSIQ.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum {
+  PAD_IDLE = 0,
+  POWERED_ASCENT = 1,
+  UNPOWERED_ASCENT = 2,
+  DESCENT = 3
+} FlightState;
 
+// One per loop after launch. In flash each record is followed by one byte with its length.
+typedef struct {
+  uint8_t type;             // 1 = flight record
+  uint8_t version;          // 2 (version 1 was the longer format on the flight-full branch)
+  uint8_t state;
+  uint8_t flags;            // same bits as the telemetry flags
+  uint32_t time_ms;
+  float accel_g[3];
+  float gyro_dps[3];
+  float pressure_pa;
+  float temperature_c;
+  float altitude_m;
+  float tilt_deg[2];
+  float gimbal_deg[2];
+} LogRecord;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define LSM6DS3TR_I2C_ADDRESS 0x6A  // 7 bit, SA0 is tied low on the board
 #define LOOP_MS             10      // 100 Hz
 #define TELEMETRY_EVERY     5       // loops, 20 Hz
-#define IMU_FAIL_LIMIT      5       // failed reads in a row before we stop asking
-#define BARO_FAIL_LIMIT     3
-#define BARO_SILENT_MS      500     // no new sample for this long = broken
-#define SENSOR_RETRY_MS     2000    // restart a broken sensor this often, never while steering
-#define QUICK_RETRY_LOOPS   10      // just try to read a broken sensor again, any time
-#define IMU_TIMEOUT_MS      5       // short, so a bad bus can't stall the flight loop
-#define GYRO_ZERO_SAMPLES   200     // at 416 Hz, about half a second with the discarded ones
-#define GYRO_ZERO_SPREAD    2.0f    // deg/s. Readings further apart than this = not sitting still
-#define I2C_BUSY_MAX_MS     2       // bus busy for longer than this = stuck, reset it
-#define LOG_MAX_PER_LOOP    3       // flash writes per loop while catching up
-#define LOG_BUDGET_MS       3       // no extra writes once the loop has taken this long, so even
-                                    // the slowest flash page writes (3 ms each) fit in 10 ms
 
+// Acceleration is along the nose: +1 g on the pad, about 0 g or less while coasting
+#define LAUNCH_ACCEL_G      2.0f    // our estimate: an F15-0 gives ~2.9 g average on 500 g
+#define LAUNCH_TIME_MS      100     // above that for this long = launch
+#define BURNOUT_ACCEL_G     0.5f
+#define BURNOUT_TIME_MS     100     // below that for this long = burnout
+#define POWERED_MAX_MS      7000    // the F15 burns 3.45 s. Backup if the IMU dies mid-burn
+#define APOGEE_DROP_M       2.0f    // this far below the peak...
+#define APOGEE_SAMPLES      3       // ...for this many barometer samples = falling
+
+// A bump on the pad can look like a launch: never got high, and back to a steady 1 g
+#define BUMP_MAX_ALTITUDE_M 15.0f
+#define BUMP_REST_G         0.3f    // within this of 1 g
+#define BUMP_REST_MS        3000
+
+#define LOG_MAX_MS          300000  // stop logging 5 min after launch, so the chip can't fill up
+#define FLASH_FAIL_LIMIT    3       // failed writes in a row before we give up on logging
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -73,40 +93,33 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-static LSM6DS3_t imu;
-// Slower than LSM6DS3_ROCKET_CONFIG on purpose: we read at 100 Hz, and 416 Hz makes the chip's
-// own filters cut more motor vibration (accel 46 Hz). INT1 goes to PC5, but we poll instead.
-static const LSM6DS3_Config_t imu_config = {
-  .accel_odr = LSM6DS3_ODR_416, .accel_fs = LSM6DS3_XL_16G,
-  .accel_lpf2 = true, .accel_lpf2_cutoff = LSM6DS3_LPF2_ODR_9,
-  .gyro_odr = LSM6DS3_ODR_416, .gyro_fs = LSM6DS3_G_2000DPS,
-  .int1_drdy = true
-};
-static BMP581_t barometer;
 static W25Q_Handle flash = { &hspi1, FLASH_CS_GPIO_Port, FLASH_CS_Pin, 0 };
 static const Servo_t servo_x = { &htim3, TIM_CHANNEL_3, SERVO_X_CENTER_US, SERVO_X_US_PER_DEG,
                                  SERVO_X_DIRECTION, SERVO_MIN_US, SERVO_MAX_US };
 static const Servo_t servo_y = { &htim3, TIM_CHANNEL_4, SERVO_Y_CENTER_US, SERVO_Y_US_PER_DEG,
                                  SERVO_Y_DIRECTION, SERVO_MIN_US, SERVO_MAX_US };
 
-static FlightControl flight;
-static FlightInputs inputs;         // latest sensor values, rocket axes
-static float temperature_c;
+static FlightState state = PAD_IDLE;
+static Sensors_t sensors;
+static PID_t pid_x;
+static PID_t pid_y;
+static float tilt_deg[2];           // X, Y
+static float gimbal_deg[2];         // X, Y
 
-static int imu_working;             // 0 = broken, not being polled
-static int baro_working;
-static int flash_working;
-static int imu_fails;
-static int baro_fails;
+static uint32_t launch_time_ms;
+static uint32_t thrust_ms;          // how long the acceleration has looked like thrust,
+static uint32_t coast_ms;           // like coasting,
+static uint32_t rest_ms;            // and like standing still
+static float peak_altitude_m;
+static float last_altitude_m;
+static int below_peak_count;
+
+static int armed;                   // only a status, there is no pyro code yet
+static uint8_t last_command_id;
+static uint8_t last_command_result;
+
+static int flash_ok;
 static int flash_fails;
-static uint32_t last_baro_ms;
-static uint32_t last_retry_ms;
-static uint32_t loop_count;
-
-static LogRing log_ring;            // about 10 KB
-static SettingsRecord settings_record;
-static int settings_pending;        // 1 = write the settings before the next record
-static uint32_t dropped_records;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -122,317 +135,176 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-// A sensor that was cut off in the middle of a reply can hold SDA low forever.
-// Clocking SCL 9 times lets it finish, then a stop condition frees the bus.
-static void free_i2c_bus(void)
+static void launch(uint32_t now)
 {
-  GPIO_InitTypeDef pins = {0};
+  state = POWERED_ASCENT;
+  launch_time_ms = now;
+  thrust_ms = 0;            // start fresh, so old data can't count for the next change
+  coast_ms = 0;
+  rest_ms = 0;
+  peak_altitude_m = sensors.altitude_m;
+  below_peak_count = 0;
+  PID_Reset(&pid_x);
+  PID_Reset(&pid_y);
 
-  __HAL_RCC_GPIOB_CLK_ENABLE();
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_SET);
-  pins.Pin = GPIO_PIN_6 | GPIO_PIN_7;       // SCL, SDA
-  pins.Mode = GPIO_MODE_OUTPUT_OD;
-  pins.Pull = GPIO_NOPULL;
-  pins.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &pins);
+  /* >>> GIMBAL RELEASE SERVO GOES HERE (Sai Yajwin and Rutvik) <<<
+   * PB5 = TIM3 CH2 is configured but its PWM is NOT started.
+   * After a bump that looked like a launch, this runs again for the real one. */
+}
 
-  // each step waits a few microseconds, about 100 kHz or slower
-  for (int i = 0; i < 10; i++) {
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
-    if (i == 9) {
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
-    }
-    for (volatile int wait = 0; wait < 300; wait++) {}
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
-    for (volatile int wait = 0; wait < 300; wait++) {}
+static void update_state(uint32_t now, uint32_t dt_ms)
+{
+  float accel_up = sensors.accel_g[2];
+
+  if (sensors.imu_ok) {       // old data must never cause a state change
+    thrust_ms = accel_up > LAUNCH_ACCEL_G ? thrust_ms + dt_ms : 0;
+    coast_ms = accel_up < BURNOUT_ACCEL_G ? coast_ms + dt_ms : 0;
+    rest_ms = fabsf(accel_up - 1.0f) < BUMP_REST_G ? rest_ms + dt_ms : 0;
   }
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
-}
 
-// Call before talking to a sensor. A glitch (motor ignition for example) can leave the
-// I2C peripheral stuck "busy", which would block both sensors for the rest of the flight.
-static int i2c_ready(void)
-{
-  uint32_t start = HAL_GetTick();
+  if (sensors.baro_new) {
+    // two samples in a row, so one pressure spike can't fake a peak
+    peak_altitude_m = fmaxf(peak_altitude_m, fminf(sensors.altitude_m, last_altitude_m));
+    last_altitude_m = sensors.altitude_m;
+  }
 
-  while (__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY)) {
-    if (HAL_GetTick() - start >= I2C_BUSY_MAX_MS) {
-      HAL_I2C_Init(&hi2c1);     // resets the peripheral, takes microseconds
-      return !__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY);
+  switch (state) {
+  case PAD_IDLE:
+    if (thrust_ms >= LAUNCH_TIME_MS) {
+      launch(now);
+    }
+    break;
+
+  case POWERED_ASCENT:
+    if (coast_ms >= BURNOUT_TIME_MS || now - launch_time_ms >= POWERED_MAX_MS) {
+      state = UNPOWERED_ASCENT;
+    }
+    break;
+
+  case UNPOWERED_ASCENT:
+    if (sensors.baro_new) {
+      below_peak_count = sensors.altitude_m < peak_altitude_m - APOGEE_DROP_M ? below_peak_count + 1 : 0;
+      if (below_peak_count >= APOGEE_SAMPLES) {
+        state = DESCENT;
+      }
+    }
+    break;
+
+  case DESCENT:
+    break;
+  }
+
+  // Was it only a bump? Go back to the pad, or steer if the real launch comes first
+  int never_flew = fmaxf(peak_altitude_m, fabsf(sensors.altitude_m)) < BUMP_MAX_ALTITUDE_M;
+  if (state != PAD_IDLE && never_flew && sensors.imu_ok) {
+    if (rest_ms >= BUMP_REST_MS && sensors.baro_ok && sensors.pad_pressure_pa > 0.0f) {
+      state = PAD_IDLE;
+    } else if (state != POWERED_ASCENT && thrust_ms >= LAUNCH_TIME_MS) {
+      launch(now);
     }
   }
-  return 1;
 }
 
-static void start_imu(void)
+static void steer(float dt_s)
 {
-  float gyro_zero[3];
-
-  // Init clears the gyro zero. Keep the one from power-up when restarting the IMU later
-  memcpy(gyro_zero, imu.gyro_bias, sizeof(gyro_zero));
-  imu_working = LSM6DS3_Init(&imu, &hi2c1, LSM6DS3TR_I2C_ADDRESS, &imu_config) == LSM6DS3_OK;
-  memcpy(imu.gyro_bias, gyro_zero, sizeof(gyro_zero));
-  imu.timeout_ms = IMU_TIMEOUT_MS;
-  imu_fails = 0;
+  gimbal_deg[0] = 0.0f;
+  gimbal_deg[1] = 0.0f;
+  if (sensors.imu_ok) {
+    estimate_tilt(sensors.gyro_dps, sensors.accel_g, dt_s, tilt_deg);
+    if (state == POWERED_ASCENT) {
+      gimbal_deg[0] = PID_Update(&pid_x, tilt_deg[0], sensors.gyro_dps[0], dt_s);
+      gimbal_deg[1] = PID_Update(&pid_y, tilt_deg[1], sensors.gyro_dps[1], dt_s);
+    }
+  }
+  Servo_Write(&servo_x, gimbal_deg[0] * SERVO_X_DEG_PER_GIMBAL_DEG);
+  Servo_Write(&servo_y, gimbal_deg[1] * SERVO_Y_DEG_PER_GIMBAL_DEG);
 }
 
-// Fails if there is no NEW sample (for example the chip lost power and reset itself),
-// so old values are never mistaken for fresh ones
-static int get_imu_sample(LSM6DS3_Data_t *sample)
+static void handle_command(uint8_t id, uint8_t command)
 {
-  bool accel_new = false;
-  bool gyro_new = false;
-
-  return LSM6DS3_DataReady(&imu, &accel_new, &gyro_new) == LSM6DS3_OK && accel_new && gyro_new
-      && LSM6DS3_ReadData(&imu, sample) == LSM6DS3_OK;
-}
-
-static int try_barometer(uint8_t address)
-{
-  return BMP581_Init(&barometer, &hi2c1, address) == HAL_OK
-      && BMP581_Start10Hz(&barometer) == HAL_OK;
-}
-
-static void start_barometer(void)
-{
-  baro_working = try_barometer(BMP581_I2C_ADDRESS_LOW) || try_barometer(BMP581_I2C_ADDRESS_HIGH);
-  baro_fails = 0;
-  last_baro_ms = HAL_GetTick();
-}
-
-static void read_imu(void)
-{
-  LSM6DS3_Data_t sample;
-
-  inputs.imu_ok = 0;
-  if (!imu_working && loop_count % QUICK_RETRY_LOOPS != 0) {
+  // The radio repeats a command until it hears back, so skip one we already did.
+  // Disarm is always obeyed.
+  if (id == 0 || (id == last_command_id && command != COMMAND_DISARM)) {
     return;
   }
-  if (i2c_ready() && get_imu_sample(&sample)) {
-    const float accel[3] = { sample.ax, sample.ay, sample.az };
-    const float gyro[3] = { sample.gx, sample.gy, sample.gz };
-    FlightControl_MapImuAxes(accel, inputs.accel_g);
-    FlightControl_MapImuAxes(gyro, inputs.gyro_dps);
-    inputs.imu_ok = 1;
-    imu_working = 1;
-    imu_fails = 0;
-  } else if (++imu_fails >= IMU_FAIL_LIMIT) {
-    imu_working = 0;
+  last_command_id = id;
+  last_command_result = RESULT_ACCEPTED;
+  if (command == COMMAND_DISARM) {
+    armed = 0;
+  } else if (command != COMMAND_ARM) {
+    last_command_result = RESULT_UNKNOWN;
+  } else if (state == PAD_IDLE) {
+    armed = 1;
+  } else {
+    last_command_result = RESULT_REFUSED;
   }
 }
 
-static void read_barometer(void)
+static int is_logging(uint32_t now)
 {
-  uint8_t ready = 0;
-  float pressure;
-  float temperature;
-
-  inputs.baro_new = 0;
-  if (!baro_working && loop_count % QUICK_RETRY_LOOPS != QUICK_RETRY_LOOPS / 2) {
-    return;     // half way between the IMU's tries, so one loop never waits for both
-  }
-  HAL_StatusTypeDef result = i2c_ready() ? BMP581_IsDataReady(&barometer, &ready) : HAL_ERROR;
-  if (result == HAL_OK && ready) {
-    result = BMP581_Read(&barometer, &pressure, &temperature);
-  }
-  if (result != HAL_OK) {
-    if (++baro_fails >= BARO_FAIL_LIMIT) {
-      baro_working = 0;
-    }
-    return;
-  }
-  baro_fails = 0;
-  if (ready) {
-    inputs.pressure_pa = pressure;
-    temperature_c = temperature;
-    inputs.baro_new = 1;
-    baro_working = 1;
-    last_baro_ms = inputs.time_ms;
-  } else if (inputs.time_ms - last_baro_ms >= BARO_SILENT_MS) {
-    baro_working = 0;
-  }
+  return flash_ok && state != PAD_IDLE && now - launch_time_ms < LOG_MAX_MS;
 }
 
-// For a sensor that needs its settings again. Never while steering, because
-// starting one can block for over 100 ms.
-static void retry_broken_sensors(void)
-{
-  if (flight.state == POWERED_ASCENT || (imu_working && baro_working)
-      || inputs.time_ms - last_retry_ms < SENSOR_RETRY_MS) {
-    return;
-  }
-  last_retry_ms = inputs.time_ms;
-  free_i2c_bus();
-  HAL_I2C_DeInit(&hi2c1);   // so the init below also gives the pins back to I2C
-  HAL_I2C_Init(&hi2c1);
-  if (!i2c_ready()) {
-    return;                 // still stuck, don't waste time on both sensors
-  }
-  // LSM6DS3_Init waits 20 ms before it notices a missing chip, so ask for its ID first
-  uint8_t id;
-  if (!imu_working && LSM6DS3_ReadRegs(&imu, LSM6DS3_REG_WHO_AM_I, &id, 1) == LSM6DS3_OK) {
-    start_imu();
-  }
-  if (!baro_working) {
-    start_barometer();
-  }
-}
-
-static uint8_t status_flags(void)
+static uint8_t status_flags(uint32_t now)
 {
   uint8_t flags = 0;
 
-  if (flight.armed)    flags |= FLAG_ARMED;
-  if (inputs.imu_ok)   flags |= FLAG_IMU_OK;
-  if (baro_working)    flags |= FLAG_BARO_OK;
-  if (flash_working)   flags |= FLAG_FLASH_OK;
-  if (flash_working && flight.state != PAD_IDLE && !flight.landed) flags |= FLAG_LOGGING;
-  if (flight.pid[0].saturated || flight.pid[1].saturated)          flags |= FLAG_GIMBAL_AT_LIMIT;
-  if (FC_ORIENTATION_IS_PLACEHOLDER)                               flags |= FLAG_ORIENTATION_PLACEHOLDER;
+  if (armed)               flags |= FLAG_ARMED;
+  if (sensors.imu_ok)      flags |= FLAG_IMU_OK;
+  if (sensors.baro_ok)     flags |= FLAG_BARO_OK;
+  if (flash_ok)            flags |= FLAG_FLASH_OK;
+  if (is_logging(now))     flags |= FLAG_LOGGING;
+  if (TILT_IS_PLACEHOLDER) flags |= FLAG_TILT_PLACEHOLDER;
+  if (fabsf(gimbal_deg[0]) >= GIMBAL_LIMIT_DEG || fabsf(gimbal_deg[1]) >= GIMBAL_LIMIT_DEG) {
+    flags |= FLAG_GIMBAL_AT_LIMIT;
+  }
   return flags;
 }
 
-static void count_dropped(void)
+static void write_log(uint32_t now)
 {
-  if (dropped_records < 0xFFFF) {
-    dropped_records++;
-  }
-}
+  const LogRecord record = {
+    .type = 1, .version = 2, .state = (uint8_t)state, .flags = status_flags(now), .time_ms = now,
+    .accel_g = { sensors.accel_g[0], sensors.accel_g[1], sensors.accel_g[2] },
+    .gyro_dps = { sensors.gyro_dps[0], sensors.gyro_dps[1], sensors.gyro_dps[2] },
+    .pressure_pa = sensors.pressure_pa,
+    .temperature_c = sensors.temperature_c,
+    .altitude_m = sensors.altitude_m,
+    .tilt_deg = { tilt_deg[0], tilt_deg[1] },
+    .gimbal_deg = { gimbal_deg[0], gimbal_deg[1] }
+  };
 
-// 1 = the oldest record in the ring belongs in flash. In PAD_IDLE only records left from
-// a flight do (after a false launch), so the ring keeps the last second before launch.
-static int records_waiting(void)
-{
-  const FlightRecord *oldest = LogRing_Oldest(&log_ring);
-
-  return oldest != NULL && (flight.state != PAD_IDLE || oldest->state != PAD_IDLE);
-}
-
-// Writes the oldest waiting records to flash
-static void write_log_to_flash(uint32_t loop_start_ms)
-{
-  if (UsbLog_Erasing()) {
-    return;     // the chip is busy (a launch in the middle of an erase), the ring holds 1 s
-  }
-  for (int i = 0; i < LOG_MAX_PER_LOOP && flash_working && records_waiting(); i++) {
-    if (i > 0 && HAL_GetTick() - loop_start_ms >= LOG_BUDGET_MS) {
-      break;
-    }
-    const void *data = &settings_record;
-    uint32_t length = sizeof(settings_record);
-    if (!settings_pending) {
-      data = LogRing_Oldest(&log_ring);
-      length = sizeof(FlightRecord);
-    }
-
-    if (W25Q_LogData(&flash, data, length) == HAL_OK) {
-      flash_fails = 0;
-    } else {
-      count_dropped();
-      if (++flash_fails >= 3) {
-        flash_working = 0;      // full or broken: stop trying, keep flying
-      }
-    }
-
-    if (settings_pending) {
-      settings_pending = 0;
-    } else {
-      LogRing_Pop(&log_ring);
-    }
-  }
-}
-
-static void add_log_record(void)
-{
-  FlightRecord record = {0};
-
-  record.type = RECORD_TYPE_FLIGHT;
-  record.version = FLIGHT_LOG_VERSION;
-  record.state = (uint8_t)flight.state;
-  record.flags = status_flags();
-  record.time_ms = inputs.time_ms;
-  record.dropped_records = (uint16_t)dropped_records;
-  record.dt_ms = (uint16_t)(inputs.dt_s * 1000.0f + 0.5f);
-  record.saturation = (uint8_t)(flight.pid[0].saturated | (flight.pid[1].saturated << 1));
-  record.baro_new = (uint8_t)inputs.baro_new;
-  record.command_id = flight.last_command_id;
-  record.command_result = flight.last_command_result;
-  for (int i = 0; i < 3; i++) {
-    record.accel_g[i] = inputs.accel_g[i];
-    record.gyro_dps[i] = inputs.gyro_dps[i];
-  }
-  record.pressure_pa = inputs.pressure_pa;
-  record.temperature_c = temperature_c;
-  record.altitude_m = flight.altitude_m;
-  for (int i = 0; i < 2; i++) {
-    record.gyro_filtered_dps[i] = flight.rate_filtered_dps[i];
-    record.tilt_deg[i] = flight.tilt_deg[i];
-    record.p_deg[i] = flight.pid[i].p;
-    record.i_deg[i] = flight.pid[i].i;
-    record.d_deg[i] = flight.pid[i].d;
-    record.gimbal_deg[i] = flight.gimbal_deg[i];
-  }
-
-  // Overwriting the oldest record is normal on the pad, in flight it's a lost record
-  if (LogRing_Push(&log_ring, &record) && flight.state != PAD_IDLE) {
-    count_dropped();
-  }
-}
-
-static void send_telemetry(void)
-{
-  static uint16_t sequence;
-  Telemetry t = {0};
-
-  t.sequence = sequence++;
-  t.time_ms = inputs.time_ms;
-  t.state = (uint8_t)flight.state;
-  t.flags = status_flags();
-  for (int i = 0; i < 3; i++) {
-    t.accel_g[i] = inputs.accel_g[i];
-    t.gyro_dps[i] = inputs.gyro_dps[i];
-  }
-  t.altitude_m = flight.altitude_m;
-  t.pressure_pa = inputs.pressure_pa;
-  t.temperature_c = temperature_c;
-  for (int i = 0; i < 2; i++) {
-    t.tilt_deg[i] = flight.tilt_deg[i];
-    t.gimbal_deg[i] = flight.gimbal_deg[i];
-  }
-  t.command_id = flight.last_command_id;
-  t.command_result = flight.last_command_result;
-  RadioLink_SendTelemetry(&t);
-}
-
-// 1 = there is space for another record
-static int flash_has_room(void)
-{
-  return flash.next_log_address + sizeof(FlightRecord) + 1 <= W25Q_TOTAL_SIZE;
-}
-
-// Download and erase over USB. Does nothing much unless a computer is asking.
-static void service_usb(void)
-{
-  UsbLogStatus status;
-
-  status.state = (uint8_t)flight.state;
-  status.flags = status_flags();
-  status.landed = flight.landed;
-  status.armed = flight.armed;
-  status.log_waiting = flash_working && records_waiting();
-  if (UsbLog_Service(&status)) {    // an erase ended: log to the chip (again)
-    flash_working = UsbLog_ChipWorking() && flash_has_room();
+  if (W25Q_LogData(&flash, &record, sizeof(record)) == HAL_OK) {
     flash_fails = 0;
+  } else if (++flash_fails >= FLASH_FAIL_LIMIT) {
+    flash_ok = 0;             // full or broken: keep flying without it
   }
 }
 
-// Slow blink = all sensors and flash ok, fast blink = something failed
-static void update_status_led(void)
+static void send_telemetry(uint32_t now)
 {
-  uint32_t half_period_ms = (imu_working && baro_working && flash_working) ? 500 : 100;
+  const Telemetry_t telemetry = {
+    .time_ms = now, .state = (uint8_t)state, .flags = status_flags(now),
+    .accel_g = { sensors.accel_g[0], sensors.accel_g[1], sensors.accel_g[2] },
+    .gyro_dps = { sensors.gyro_dps[0], sensors.gyro_dps[1], sensors.gyro_dps[2] },
+    .altitude_m = sensors.altitude_m,
+    .pressure_pa = sensors.pressure_pa,
+    .temperature_c = sensors.temperature_c,
+    .tilt_deg = { tilt_deg[0], tilt_deg[1] },
+    .gimbal_deg = { gimbal_deg[0], gimbal_deg[1] },
+    .command_id = last_command_id, .command_result = last_command_result
+  };
+
+  Telemetry_Send(&telemetry);
+}
+
+// Slow blink = sensors and flash ok, fast blink = something failed
+static void update_status_led(uint32_t now)
+{
+  uint32_t half_period_ms = (sensors.imu_ok && sensors.baro_ok && flash_ok) ? 500 : 100;
 
   HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin,
-                    ((inputs.time_ms / half_period_ms) & 1) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                    ((now / half_period_ms) & 1) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 /* USER CODE END 0 */
 
@@ -469,29 +341,16 @@ int main(void)
   MX_SPI1_Init();
   MX_TIM3_Init();
   MX_USART2_UART_Init();
-  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-  // Centre the gimbal first. The release servo (TIM3 CH2) is deliberately not started.
-  Servo_Start(&servo_x);
+  Servo_Start(&servo_x);      // centred
   Servo_Start(&servo_y);
+  Telemetry_Init(&huart2);
+  flash_ok = W25Q_Init(&flash) == HAL_OK
+          && flash.next_log_address + sizeof(LogRecord) < W25Q_TOTAL_SIZE;
+  Sensors_Init(&sensors, &hi2c1);
 
-  FlightControl_Init(&flight);      // PAD_IDLE, disarmed
-  RadioLink_Init(&huart2);
-
-  // A missing or full flash chip is not fatal, we just fly without logging
-  int flash_found = W25Q_Init(&flash) == HAL_OK;
-  flash_working = flash_found && flash_has_room();
-  UsbLog_Init(&flash, flash_found);     // a full chip can still be downloaded and erased
-
-  start_imu();
-  if (imu_working) {
-    // Only here, never in flight: it blocks. If the rocket is moving the zero stays at 0
-    LSM6DS3_CalibrateGyro(&imu, GYRO_ZERO_SAMPLES, GYRO_ZERO_SPREAD);
-  }
-  start_barometer();
-
-  uint32_t next_loop_ms = HAL_GetTick();
-  uint32_t last_loop_ms = next_loop_ms;
+  uint32_t last_loop_ms = HAL_GetTick();
+  uint32_t loop_count = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -502,66 +361,37 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     uint32_t now = HAL_GetTick();
-    if ((int32_t)(now - next_loop_ms) < 0) {
-      // spare time makes downloads fast. Not in the last millisecond, so no pass starts late.
-      if (next_loop_ms - now > 1) {
-        service_usb();
-      }
+    uint32_t dt_ms = now - last_loop_ms;
+    if (dt_ms < LOOP_MS) {
       continue;
     }
-    next_loop_ms += LOOP_MS;
-    if ((int32_t)(now - next_loop_ms) >= 0) {
-      next_loop_ms = now + LOOP_MS;     // fell behind: carry on from here, don't run a burst
-    }
-    inputs.time_ms = now;
-    inputs.dt_s = (float)(now - last_loop_ms) * 0.001f;
-    if (inputs.dt_s > 0.05f) {
-      inputs.dt_s = 0.05f;              // one long pause must not jolt the PID
-    }
     last_loop_ms = now;
+    if (dt_ms > 50) {
+      dt_ms = 50;             // one long pause must not jolt the PID
+    }
 
-    read_imu();
-    read_barometer();
+    Sensors_Read(&sensors, state == PAD_IDLE && thrust_ms == 0);
 
     uint8_t command_id;
     uint8_t command;
-    while (RadioLink_GetCommand(&command_id, &command)) {
-      FlightControl_HandleCommand(&flight, command_id, command);
+    while (Telemetry_GetCommand(&command_id, &command)) {
+      handle_command(command_id, command);
     }
 
-    FlightState previous_state = flight.state;
-    FlightControl_Update(&flight, &inputs);
+    update_state(now, dt_ms);
+    steer(dt_ms * 0.001f);
 
-    Servo_Write(&servo_x, flight.gimbal_deg[0] * SERVO_X_DEG_PER_GIMBAL_DEG);
-    Servo_Write(&servo_y, flight.gimbal_deg[1] * SERVO_Y_DEG_PER_GIMBAL_DEG);
-
-    if (previous_state != POWERED_ASCENT && flight.state == POWERED_ASCENT) {
-      FlightLog_MakeSettings(&settings_record, now, LOOP_MS);
-      settings_pending = 1;
-
-      /* >>> GIMBAL RELEASE SERVO GOES HERE (Sai Yajwin and Rutvik) <<<
-       * This runs when a launch is detected. After a bump on the pad that looked
-       * like a launch, it runs again for the real one.
-       * PB5 = TIM3 CH2 is already configured but its PWM is NOT started.
-       * Plan from the task sheet: hold at 90 deg before launch (Servo_Start and
-       * a write in USER CODE 2 above), go to 0 deg here.
-       * Check first: a DS150CLHV only reaches 75 deg either side of centre, so
-       * "90 -> 0" must be 90 deg of travel such as +45 -> -45 (2000 -> 1000 us).
-       * A false launch returns to PAD_IDLE, decide whether to re-latch then. */
+    if (is_logging(now)) {
+      write_log(now);
     }
-
-    // drain before adding, so there is room in the full prelaunch ring at launch
-    write_log_to_flash(now);
-    if (!flight.landed) {
-      add_log_record();
-    }
-
     if (++loop_count % TELEMETRY_EVERY == 0) {
-      send_telemetry();
+      send_telemetry(now);
     }
-    service_usb();
-    update_status_led();
-    retry_broken_sensors();
+    update_status_led(now);
+
+    if (state != POWERED_ASCENT) {
+      Sensors_RestartBroken(&sensors);
+    }
   }
   /* USER CODE END 3 */
 }
@@ -620,7 +450,7 @@ static void MX_I2C1_Init(void)
 {
 
   /* USER CODE BEGIN I2C1_Init 0 */
-  free_i2c_bus();
+  Sensors_FreeBus();
 
   /* USER CODE END I2C1_Init 0 */
 
